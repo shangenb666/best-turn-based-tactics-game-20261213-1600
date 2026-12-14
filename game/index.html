@@ -1,0 +1,798 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EMBERLINE — turn-based tactics where your own trail burns</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #17100d; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="EMBERLINE turn-based tactics game"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* =====================================================================
+   EMBERLINE — a finite turn-based tactics campaign in one static file.
+   The twist on the genre default: movement is not free positioning.
+   Every tile a unit crosses (hero or enemy) catches fire for 2 turns
+   and burns whoever stands on it, friend or foe. Your safest route
+   and your best weapon are the same line of tiles — drawn by walking.
+   Content is countable and finite: 6 named heroes, 8 enemy types,
+   12 maps in 3 chapters, then the campaign ends with a full audit.
+   ===================================================================== */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const W = 1280, H = 720;
+const COLS = 14, ROWS = 10, TILE = 54;
+const BX = 18, BY = 86;                 // board origin
+const PX = 792, PW = 470;               // right panel
+const EMBER_DAMAGE = 4, EMBER_TURNS = 2;
+
+// ---------- deterministic helpers ----------
+function hash(n) { let x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+let rngState = 1234567;
+function rng() { rngState = (rngState * 1103515245 + 12345) & 0x7fffffff; return rngState / 0x7fffffff; }
+function seedRng(s) { rngState = (s * 2654435761) & 0x7fffffff || 7; }
+const key = (x, y) => x + ',' + y;
+const inBoard = (x, y) => x >= 0 && y >= 0 && x < COLS && y < ROWS;
+const dist = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------- content: 6 heroes, 8 enemy types, 12 maps / 3 chapters ----------
+const HEROES = [
+  { id:'mira',  name:'Mira',  cls:'Warden',      move:4, rMin:1, rMax:1, hp:34, atk:11, def:3, color:'#2e8f86', icon:'✦', ability:'Ember Nova',     abilityText:'6 damage to every adjacent enemy' },
+  { id:'tomas', name:'Tomas', cls:'Lancer',      move:6, rMin:1, rMax:1, hp:28, atk:10, def:2, color:'#3f7fbf', icon:'♞', ability:'Second Charge',  abilityText:'Move and strike again this turn, +3 ATK' },
+  { id:'sera',  name:'Sera',  cls:'Ash Archer',  move:4, rMin:2, rMax:3, hp:24, atk:9,  def:1, color:'#7a9a3d', icon:'➶', ability:'Cinder Volley',  abilityText:'5 damage to every enemy at range 2–3' },
+  { id:'bram',  name:'Bram',  cls:'Pyre Knight', move:4, rMin:1, rMax:1, hp:38, atk:12, def:4, color:'#b06a2c', icon:'♜', ability:'Bulwark',        abilityText:'Restore 8 HP and douse embers around him' },
+  { id:'ilya',  name:'Ilya',  cls:'Ash Mage',    move:4, rMin:1, rMax:2, hp:22, atk:13, def:0, color:'#8a5fb0', icon:'☄', ability:'Cinder Burst',   abilityText:'7 damage to every enemy within 2 tiles' },
+  { id:'noa',   name:'Noa',   cls:'Scout',       move:7, rMin:1, rMax:2, hp:25, atk:8,  def:1, color:'#c2a13a', icon:'♟', ability:'Smoke Step',     abilityText:'Move again; her new trail does not burn' },
+];
+const ENEMIES = {
+  husk:     { cls:'Husk',        move:4, rMin:1, rMax:1, hp:16, atk:7,  def:0, color:'#6e6259', icon:'♙' },
+  spearman: { cls:'Spearman',    move:4, rMin:1, rMax:1, hp:22, atk:9,  def:2, color:'#8a4a3a', icon:'♟' },
+  crossbow: { cls:'Crossbow',    move:4, rMin:2, rMax:3, hp:18, atk:9,  def:1, color:'#7a5a35', icon:'➶' },
+  brute:    { cls:'Brute',       move:3, rMin:1, rMax:1, hp:36, atk:13, def:3, color:'#93392e', icon:'♜' },
+  wraith:   { cls:'Wraith',      move:6, rMin:1, rMax:1, hp:20, atk:11, def:0, color:'#5d6e8a', icon:'☾' },
+  cultist:  { cls:'Pyre Cultist',move:4, rMin:1, rMax:2, hp:20, atk:12, def:0, color:'#c2551f', icon:'☄' },
+  hound:    { cls:'Iron Hound',  move:7, rMin:1, rMax:1, hp:18, atk:9,  def:1, color:'#4f4a44', icon:'♞' },
+  ashlord:  { cls:'The Ashlord', move:4, rMin:1, rMax:2, hp:52, atk:15, def:4, color:'#a11f2e', icon:'♛' },
+};
+const CHAPTERS = ['I · The Burnt Fields', 'II · The River of Cinders', 'III · The Ashen Crown'];
+const MAPS = [
+  { name:'First Sparks',      chapter:0, par:6,  biome:'fields', foes:['husk','husk','spearman','hound'] },
+  { name:'Hedgerow Ambush',   chapter:0, par:7,  biome:'fields', foes:['husk','spearman','crossbow','hound','husk'] },
+  { name:'The Toll Bridge',   chapter:0, par:7,  biome:'river',  foes:['spearman','spearman','crossbow','brute','husk'] },
+  { name:'Fields of Glass',   chapter:0, par:8,  biome:'fields', foes:['hound','hound','cultist','spearman','crossbow','husk'] },
+  { name:'Cinder Ford',       chapter:1, par:8,  biome:'river',  foes:['wraith','spearman','crossbow','brute','cultist'] },
+  { name:'The Drowned Mill',  chapter:1, par:8,  biome:'river',  foes:['husk','husk','wraith','crossbow','cultist','spearman'] },
+  { name:'Emberline Crossing',chapter:1, par:8,  biome:'river',  foes:['spearman','brute','crossbow','hound','cultist','wraith','husk','spearman','hound'] },
+  { name:'Smoke Orchard',     chapter:1, par:9,  biome:'fields', foes:['wraith','wraith','cultist','brute','crossbow','hound','spearman'] },
+  { name:'The Sunken Causeway',chapter:2,par:9,  biome:'river',  foes:['brute','brute','crossbow','crossbow','cultist','wraith','hound'] },
+  { name:'Gate of Cinders',   chapter:2, par:9,  biome:'ruins',  foes:['spearman','spearman','brute','cultist','cultist','wraith','hound','crossbow'] },
+  { name:'The Crown Approach',chapter:2, par:10, biome:'ruins',  foes:['brute','wraith','wraith','cultist','crossbow','hound','hound','spearman'] },
+  { name:'The Ashen Crown',   chapter:2, par:11, biome:'ruins',  foes:['ashlord','brute','cultist','wraith','crossbow','hound','spearman','cultist'] },
+];
+const TERRAIN = {
+  '.': { name:'Grass',  cost:1, def:0, hit:90 },
+  'R': { name:'Road',   cost:1, def:0, hit:95 },
+  'F': { name:'Forest', cost:2, def:2, hit:70 },
+  'H': { name:'High ground', cost:2, def:1, hit:85 },
+  '~': { name:'River',  cost:3, def:-1, hit:95 },
+  'S': { name:'Shrine', cost:1, def:2, hit:85 },
+  '#': { name:'Ruins',  cost:99, def:0, hit:90 },
+};
+
+// ---------- game state ----------
+let screen = 'battle';           // battle | atlas | audit
+let mapIndex = 0, turn = 1, phase = 'player';
+let terrain = [], units = [], embers = new Map();
+let selected = null, reachable = new Map(), mode = 'move';
+let forecast = null, cursor = { x: 2, y: 4 }, hover = null;
+let log = [], banner = '', bannerUntil = 0, floaters = [];
+let stats = null, campaign = null, result = null, busy = false;
+let buttons = [];
+
+function freshStats() {
+  return { emberDamage: 0, emberKills: 0, kills: 0, heroesLost: 0,
+           damageDealt: 0, tilesBurned: 0, totalFoes: 0 };
+}
+function say(msg) { log.unshift(msg); log = log.slice(0, 6); statusEl.textContent = msg; }
+function showBanner(text) { banner = text; bannerUntil = performance.now() + 2600; }
+
+function buildTerrain(map, idx) {
+  seedRng(1000 + idx * 77);
+  const grid = [];
+  for (let y = 0; y < ROWS; y++) {
+    const row = [];
+    for (let x = 0; x < COLS; x++) {
+      const r = rng();
+      let t = '.';
+      if (map.biome === 'river' && (x === 6 || x === 7) && y !== 4 && y !== 5) t = '~';
+      else if (map.biome === 'river' && (x === 6 || x === 7)) t = 'R';
+      else if (r < 0.16) t = 'F';
+      else if (r < 0.24) t = 'H';
+      else if (map.biome === 'ruins' && r < 0.32) t = '#';
+      else if (y === 4 || y === 5) t = rng() < 0.5 ? 'R' : '.';
+      row.push(t);
+    }
+    grid.push(row);
+  }
+  grid[2][3] = 'S'; grid[7][10] = 'S';           // two shrines per map
+  for (let y = 0; y < ROWS; y++) { grid[y][0] = '.'; grid[y][1] = y % 2 ? 'R' : '.'; grid[y][12] = '.'; grid[y][13] = '.'; }
+  return grid;
+}
+
+function makeUnit(def, side, x, y, name) {
+  return { id: def.id || def.cls + '-' + x + '-' + y, name: name || def.cls, cls: def.cls,
+    side, x, y, hp: def.hp, maxHp: def.hp, move: def.move, rMin: def.rMin, rMax: def.rMax,
+    atk: def.atk, def: def.def, color: def.color, icon: def.icon,
+    ability: def.ability || '', abilityText: def.abilityText || '',
+    acted: false, moved: false, abilityUsed: false, noTrail: false, atkBuff: 0 };
+}
+const unitAt = (x, y) => units.find(u => u.hp > 0 && u.x === x && u.y === y);
+const heroes = () => units.filter(u => u.side === 'hero' && u.hp > 0);
+const foes = () => units.filter(u => u.side === 'foe' && u.hp > 0);
+
+function startMap(idx, keepCampaign) {
+  mapIndex = idx;
+  const map = MAPS[idx];
+  terrain = buildTerrain(map, idx);
+  embers = new Map(); forecast = null; selected = null; reachable = new Map();
+  turn = 1; phase = 'player'; mode = 'move'; result = null; busy = false;
+  stats = freshStats(); stats.totalFoes = map.foes.length;
+  if (!keepCampaign) campaign = { cleared: 0, stars: 0, emberDamage: 0, heroesLost: 0 };
+  units = [];
+  const spawns = [[1,2],[1,4],[0,3],[1,6],[0,5],[1,7]];
+  HEROES.forEach((h, i) => units.push(makeUnit(h, 'hero', spawns[i][0], spawns[i][1], h.name)));
+  map.foes.forEach((kind, i) => {
+    const x = 10 + (i % 3), y = clamp(1 + ((i * 3) % 8), 0, ROWS - 1);
+    let yy = y; while (unitAt(x, yy) || terrain[yy][x] === '#') yy = (yy + 1) % ROWS;
+    units.push(makeUnit(ENEMIES[kind], 'foe', x, yy));
+  });
+  log = [];
+  say('Map ' + (idx + 1) + '/12 — ' + map.name + '. Defeat all ' + map.foes.length + ' enemies. Par ' + map.par + ' turns.');
+  say('Every tile you cross burns for 2 turns. So does theirs.');
+  showBanner(CHAPTERS[map.chapter] + '  ·  ' + map.name);
+  screen = 'battle';
+  selectUnit(heroes()[0]);
+}
+
+// ---------- movement: Dijkstra over terrain costs, path = the ember trail ----------
+function computeReachable(unit) {
+  const best = new Map(), prev = new Map();
+  const startK = key(unit.x, unit.y);
+  best.set(startK, 0);
+  const queue = [{ x: unit.x, y: unit.y, c: 0 }];
+  while (queue.length) {
+    queue.sort((a, b) => a.c - b.c);
+    const cur = queue.shift();
+    if (cur.c > best.get(key(cur.x, cur.y))) continue;
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const nx = cur.x + dx, ny = cur.y + dy;
+      if (!inBoard(nx, ny)) continue;
+      const t = TERRAIN[terrain[ny][nx]];
+      if (t.cost >= 99) continue;
+      const occ = unitAt(nx, ny);
+      if (occ && occ.side !== unit.side) continue;          // cannot pass enemies
+      const nc = cur.c + t.cost + (embers.has(key(nx, ny)) ? 0 : 0);
+      if (nc > unit.move) continue;
+      if (best.has(key(nx, ny)) && best.get(key(nx, ny)) <= nc) continue;
+      best.set(key(nx, ny), nc); prev.set(key(nx, ny), key(cur.x, cur.y));
+      queue.push({ x: nx, y: ny, c: nc });
+    }
+  }
+  const out = new Map();
+  for (const [k, c] of best) {
+    const [x, y] = k.split(',').map(Number);
+    if (unitAt(x, y) && !(x === unit.x && y === unit.y)) continue;  // cannot end on a unit
+    const path = []; let cur = k;
+    while (cur && cur !== startK) { const [px, py] = cur.split(',').map(Number); path.unshift({ x: px, y: py }); cur = prev.get(cur); }
+    out.set(k, { x, y, cost: c, path });
+  }
+  return out;
+}
+
+function moveUnit(unit, dest) {
+  const path = dest.path || [];
+  // The trail: every crossed tile except the one you stop on catches fire.
+  if (!unit.noTrail) {
+    const crossed = [{ x: unit.x, y: unit.y }].concat(path.slice(0, -1));
+    for (const p of crossed) {
+      if (!embers.has(key(p.x, p.y))) stats.tilesBurned++;
+      embers.set(key(p.x, p.y), EMBER_TURNS);
+    }
+  }
+  unit.noTrail = false;
+  unit.x = dest.x; unit.y = dest.y; unit.moved = true;
+  if (path.length) say(unit.name + ' moves ' + path.length + ' tiles — the trail behind ' +
+    (unit.side === 'hero' ? 'them' : 'it') + ' is burning.');
+}
+
+function selectUnit(unit) {
+  selected = unit; forecast = null;
+  if (unit && unit.side === 'hero' && !unit.acted && phase === 'player') {
+    mode = unit.moved ? 'attack' : 'move';
+    reachable = unit.moved ? new Map() : computeReachable(unit);
+  } else { reachable = new Map(); mode = 'move'; }
+  if (unit) cursor = { x: unit.x, y: unit.y };
+}
+function attackTargets(unit) {
+  return units.filter(u => u.hp > 0 && u.side !== unit.side &&
+    dist(unit, u) >= unit.rMin && dist(unit, u) <= unit.rMax);
+}
+
+// ---------- combat ----------
+function forecastFor(att, def) {
+  const attT = TERRAIN[terrain[att.y][att.x]], defT = TERRAIN[terrain[def.y][def.x]];
+  const highBonus = terrain[att.y][att.x] === 'H' ? 2 : 0;
+  const dmg = Math.max(1, att.atk + att.atkBuff + highBonus - def.def - defT.def);
+  const hit = clamp(defT.hit + (terrain[att.y][att.x] === 'H' ? 10 : 0), 50, 100);
+  const canCounter = dist(att, def) >= def.rMin && dist(att, def) <= def.rMax;
+  const counter = canCounter ? Math.max(1, def.atk - att.def - attT.def) : 0;
+  return { att, def, dmg, hit, counter, canCounter,
+           lethal: dmg >= def.hp, counterLethal: counter >= att.hp };
+}
+function dealDamage(target, amount, source) {
+  target.hp -= amount;
+  floaters.push({ x: target.x, y: target.y, text: '-' + amount, color: source === 'ember' ? '#ff9a3c' : '#ffd9d9', t: performance.now() });
+  if (source === 'hero') stats.damageDealt += amount;
+  if (source === 'ember') stats.emberDamage += amount;
+  if (target.hp <= 0) {
+    target.hp = 0;
+    say(target.name + ' falls' + (source === 'ember' ? ' to the ember trail.' : '.'));
+    if (target.side === 'foe') { stats.kills++; if (source === 'ember') stats.emberKills++; }
+    else stats.heroesLost++;
+  }
+}
+function strike(att, def) {
+  const f = forecastFor(att, def);
+  if (rng() * 100 < f.hit) {
+    dealDamage(def, f.dmg, att.side === 'hero' ? 'hero' : 'foe');
+    say(att.name + ' hits ' + def.name + ' for ' + f.dmg + '.');
+  } else say(att.name + ' misses ' + def.name + ' (' + f.hit + '% to hit).');
+  if (def.hp > 0 && f.canCounter) {
+    if (rng() * 100 < 85) { dealDamage(att, f.counter, def.side === 'hero' ? 'hero' : 'foe'); say(def.name + ' counters for ' + f.counter + '.'); }
+    else say(def.name + ' counter misses.');
+  }
+  att.acted = true; att.atkBuff = 0;
+  checkEnd();
+}
+function useAbility(unit) {
+  if (!unit || unit.abilityUsed || unit.acted) return;
+  unit.abilityUsed = true;
+  const near = foes().filter(f => dist(unit, f) <= 1);
+  if (unit.id === 'mira') { near.forEach(f => dealDamage(f, 6, 'hero')); say('Mira: Ember Nova burns ' + near.length + ' adjacent enemies for 6.'); }
+  else if (unit.id === 'sera') { const t = foes().filter(f => dist(unit, f) >= 2 && dist(unit, f) <= 3); t.forEach(f => dealDamage(f, 5, 'hero')); say('Sera: Cinder Volley hits ' + t.length + ' enemies for 5.'); }
+  else if (unit.id === 'ilya') { const t = foes().filter(f => dist(unit, f) <= 2); t.forEach(f => dealDamage(f, 7, 'hero')); say('Ilya: Cinder Burst hits ' + t.length + ' enemies for 7.'); }
+  else if (unit.id === 'bram') {
+    unit.hp = Math.min(unit.maxHp, unit.hp + 8);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) embers.delete(key(unit.x + dx, unit.y + dy));
+    say('Bram: Bulwark restores 8 HP and douses the embers around him.');
+  }
+  else if (unit.id === 'tomas') { unit.moved = false; unit.atkBuff = 3; say('Tomas: Second Charge — move again, +3 ATK.'); selectUnit(unit); return; }
+  else if (unit.id === 'noa') { unit.moved = false; unit.noTrail = true; say('Noa: Smoke Step — move again, leaving no trail.'); selectUnit(unit); return; }
+  unit.acted = true; selectUnit(heroes().find(h => !h.acted) || unit);
+  checkEnd();
+}
+function waitUnit(unit) {
+  if (!unit) return;
+  unit.acted = true;
+  say(unit.name + ' waits' + (embers.has(key(unit.x, unit.y)) ? ' — on burning ground!' : '.'));
+  const next = heroes().find(h => !h.acted);
+  if (next) selectUnit(next); else selectUnit(unit);
+}
+
+// ---------- ember tick + enemy phase ----------
+function tickEmbers() {
+  for (const [k, left] of Array.from(embers.entries())) {
+    const [x, y] = k.split(',').map(Number);
+    const u = unitAt(x, y);
+    if (u) { dealDamage(u, EMBER_DAMAGE, 'ember'); say(u.name + ' burns for ' + EMBER_DAMAGE + ' on the ember trail.'); }
+    if (left <= 1) embers.delete(k); else embers.set(k, left - 1);
+  }
+}
+function enemyPhase() {
+  phase = 'enemy'; forecast = null; reachable = new Map();
+  tickEmbers(); if (checkEnd()) return;
+  for (const foe of foes()) {
+    if (foe.hp <= 0 || !heroes().length) continue;
+    const reach = computeReachable(foe);
+    let bestDest = { x: foe.x, y: foe.y, path: [] }, bestScore = 1e9;
+    for (const dest of reach.values()) {
+      const nearest = Math.min(...heroes().map(h => dist(dest, h)));
+      const canHit = heroes().some(h => { const d = dist(dest, h); return d >= foe.rMin && d <= foe.rMax; });
+      let score = nearest * 10 - (canHit ? 50 : 0)
+        + (embers.has(key(dest.x, dest.y)) ? 35 : 0)
+        - TERRAIN[terrain[dest.y][dest.x]].def * 4;
+      if (score < bestScore) { bestScore = score; bestDest = dest; }
+    }
+    moveUnit(foe, bestDest);
+    const targets = attackTargets(foe).sort((a, b) => a.hp - b.hp);
+    if (targets.length) strike(foe, targets[0]);
+    if (checkEnd()) return;
+  }
+  // new player turn
+  turn++; phase = 'player';
+  tickEmbers(); if (checkEnd()) return;
+  for (const h of heroes()) {
+    h.acted = false; h.moved = false;
+    if (terrain[h.y][h.x] === 'S' && h.hp < h.maxHp) {
+      h.hp = Math.min(h.maxHp, h.hp + 4); say(h.name + ' rests at the shrine: +4 HP.');
+    }
+  }
+  say('— Turn ' + turn + ' · par ' + MAPS[mapIndex].par + ' · ' + foes().length + ' enemies left —');
+  selectUnit(heroes()[0]);
+}
+function endTurn() {
+  if (phase !== 'player' || busy || result) return;
+  for (const h of heroes()) h.acted = true;
+  say('Enemy phase. Their trails burn too.');
+  enemyPhase();
+}
+function checkEnd() {
+  if (result) return true;
+  if (foes().length === 0) {
+    const par = MAPS[mapIndex].par;
+    const stars = 1 + (turn <= par ? 1 : 0) + (stats.heroesLost === 0 ? 1 : 0);
+    result = { win: true, stars, rank: stars === 3 ? 'S' : stars === 2 ? 'A' : 'B' };
+    campaign.cleared = Math.max(campaign.cleared, mapIndex + 1);
+    campaign.stars += stars; campaign.emberDamage += stats.emberDamage;
+    campaign.heroesLost += stats.heroesLost;
+    screen = 'audit';
+    return true;
+  }
+  if (heroes().length === 0) {
+    result = { win: false, stars: 0, rank: '—' };
+    screen = 'audit';
+    return true;
+  }
+  return false;
+}
+
+// ---------- input ----------
+function tileFromEvent(e) {
+  const r = canvas.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * W / r.width, my = (e.clientY - r.top) * H / r.height;
+  const tx = Math.floor((mx - BX) / TILE), ty = Math.floor((my - BY) / TILE);
+  return { mx, my, tx, ty, onBoard: inBoard(tx, ty) };
+}
+function activateTile(tx, ty) {
+  if (screen !== 'battle' || phase !== 'player' || result) return;
+  cursor = { x: tx, y: ty };
+  const clicked = unitAt(tx, ty);
+  // confirm a forecast by clicking the same enemy again
+  if (forecast && clicked === forecast.def) { const f = forecast; forecast = null; strike(f.att, f.def); afterAction(); return; }
+  if (clicked && clicked.side === 'hero') { selectUnit(clicked); return; }
+  if (!selected || selected.side !== 'hero' || selected.acted) return;
+  if (clicked && clicked.side === 'foe') {
+    const d = dist(selected, clicked);
+    if (d >= selected.rMin && d <= selected.rMax) { forecast = forecastFor(selected, clicked); mode = 'attack'; }
+    else say(clicked.name + ' is out of ' + selected.name + "'s range " + selected.rMin + '–' + selected.rMax + '.');
+    return;
+  }
+  if (!selected.moved && reachable.has(key(tx, ty))) {
+    moveUnit(selected, reachable.get(key(tx, ty)));
+    reachable = new Map(); mode = 'attack'; forecast = null;
+    if (!attackTargets(selected).length) say(selected.name + ' moved. No target in range — Wait (W) or Ability (Q).');
+    return;
+  }
+  forecast = null;
+}
+function afterAction() {
+  if (result) return;
+  const next = heroes().find(h => !h.acted);
+  if (next) selectUnit(next);
+  else if (selected) selectUnit(selected);
+}
+canvas.addEventListener('mousemove', e => { const t = tileFromEvent(e); hover = t.onBoard ? { x: t.tx, y: t.ty } : null; });
+canvas.addEventListener('click', e => {
+  const t = tileFromEvent(e);
+  for (const b of buttons) {
+    if (t.mx >= b.x && t.mx <= b.x + b.w && t.my >= b.y && t.my <= b.y + b.h) { b.fn(); return; }
+  }
+  if (t.onBoard) activateTile(t.tx, t.ty);
+});
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (screen === 'atlas') { if (k === 'escape' || k === 'enter' || k === 'a') screen = 'battle'; return; }
+  if (screen === 'audit') {
+    if (k === 'enter' || k === 'n') nextAfterAudit();
+    if (k === 'a') screen = 'atlas';
+    return;
+  }
+  if (k === 'arrowleft') cursor.x = clamp(cursor.x - 1, 0, COLS - 1);
+  else if (k === 'arrowright') cursor.x = clamp(cursor.x + 1, 0, COLS - 1);
+  else if (k === 'arrowup') cursor.y = clamp(cursor.y - 1, 0, ROWS - 1);
+  else if (k === 'arrowdown') cursor.y = clamp(cursor.y + 1, 0, ROWS - 1);
+  else if (k === 'enter') activateTile(cursor.x, cursor.y);
+  else if (k === 'tab') {
+    e.preventDefault();
+    const ready = heroes().filter(h => !h.acted);
+    if (ready.length) selectUnit(ready[(ready.indexOf(selected) + 1) % ready.length]);
+  }
+  else if (k === 'e') endTurn();
+  else if (k === 'w' && selected) { waitUnit(selected); }
+  else if (k === 'q' && selected) useAbility(selected);
+  else if (k === 'a') screen = 'atlas';
+  else if (k === 'r') startMap(mapIndex, true);
+  else if (k === 'escape') { forecast = null; }
+});
+function nextAfterAudit() {
+  if (result && result.win && mapIndex < MAPS.length - 1) startMap(mapIndex + 1, true);
+  else if (result && result.win) { screen = 'atlas'; }
+  else startMap(mapIndex, true);
+}
+
+// ---------- drawing ----------
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.font = (weight || '600') + ' ' + size + 'px Georgia, "Times New Roman", serif';
+  ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+}
+function drawTile(x, y, now) {
+  const px = BX + x * TILE, py = BY + y * TILE, t = terrain[y][x], h = hash(x * 31 + y * 57 + mapIndex * 101);
+  const base = { '.': ['#5d7038','#667a3e','#54662f'], 'R': ['#9a7d52','#a3875a','#8f734a'],
+    'F': ['#42582c','#3a5028','#4a6232'], 'H': ['#7d7355','#877c5c','#736a4e'],
+    '~': ['#2e5f73','#33687e','#295668'], 'S': ['#8a7a4e','#948254','#7f6f46'], '#': ['#5a5148','#62594f','#50473f'] }[t];
+  ctx.fillStyle = base[Math.floor(h * 3) % 3];
+  ctx.fillRect(px, py, TILE, TILE);
+  // texture speckle, deterministic per tile
+  ctx.fillStyle = 'rgba(0,0,0,0.12)';
+  for (let i = 0; i < 5; i++) ctx.fillRect(px + hash(h * 100 + i) * 48, py + hash(h * 200 + i) * 48, 3, 2);
+  ctx.strokeStyle = 'rgba(20,14,8,0.35)'; ctx.strokeRect(px + 0.5, py + 0.5, TILE - 1, TILE - 1);
+  if (t === 'F') {
+    for (const [ox, oy, s] of [[14,20,13],[34,14,11],[26,36,12]]) {
+      ctx.fillStyle = '#2c4420'; ctx.beginPath(); ctx.moveTo(px + ox, py + oy - s);
+      ctx.lineTo(px + ox - s * 0.7, py + oy + s * 0.6); ctx.lineTo(px + ox + s * 0.7, py + oy + s * 0.6); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#3d5c2b'; ctx.beginPath(); ctx.moveTo(px + ox, py + oy - s * 0.7);
+      ctx.lineTo(px + ox - s * 0.45, py + oy + s * 0.4); ctx.lineTo(px + ox + s * 0.45, py + oy + s * 0.4); ctx.closePath(); ctx.fill();
+    }
+  } else if (t === 'H') {
+    ctx.fillStyle = 'rgba(255,240,200,0.25)';
+    ctx.beginPath(); ctx.moveTo(px + 8, py + 42); ctx.lineTo(px + 27, py + 14); ctx.lineTo(px + 46, py + 42); ctx.closePath(); ctx.fill();
+    text('▲', px + 27, py + 30, 13, 'rgba(60,48,20,0.8)', 'center');
+  } else if (t === '~') {
+    ctx.strokeStyle = 'rgba(190,230,245,0.55)'; ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+      const wy = py + 14 + i * 14 + Math.sin(now / 600 + x + i) * 2;
+      ctx.beginPath(); ctx.moveTo(px + 6, wy); ctx.quadraticCurveTo(px + 20, wy - 5, px + 34, wy);
+      ctx.quadraticCurveTo(px + 42, wy + 3, px + 48, wy); ctx.stroke();
+    }
+    ctx.lineWidth = 1;
+  } else if (t === 'S') {
+    ctx.fillStyle = '#d9c98a'; rr(px + 14, py + 12, 26, 30, 4); ctx.fill();
+    text('✚', px + 27, py + 27, 20, '#7a5c14', 'center', '700');
+  } else if (t === '#') {
+    ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.fillRect(px + 6, py + 30, 18, 16); ctx.fillRect(px + 28, py + 16, 16, 14);
+    ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(px + 6, py + 30, 18, 3); ctx.fillRect(px + 28, py + 16, 16, 3);
+  } else if (t === 'R') {
+    ctx.fillStyle = 'rgba(70,50,25,0.35)';
+    ctx.fillRect(px + 4, py + 24, 10, 3); ctx.fillRect(px + 24, py + 28, 12, 3); ctx.fillRect(px + 40, py + 22, 9, 3);
+  }
+}
+function drawEmber(x, y, left, now) {
+  const px = BX + x * TILE, py = BY + y * TILE;
+  const flick = 0.75 + Math.sin(now / 130 + x * 2.1 + y * 1.3) * 0.25;
+  ctx.fillStyle = 'rgba(255,92,20,' + (0.34 * flick + (left === 2 ? 0.14 : 0)) + ')';
+  ctx.fillRect(px + 2, py + 2, TILE - 4, TILE - 4);
+  for (let i = 0; i < 4; i++) {
+    const fx = px + 10 + hash(x * 7 + y * 13 + i * 3) * 34;
+    const fh = (12 + hash(i + x) * 14) * flick * (left === 2 ? 1 : 0.6);
+    ctx.fillStyle = i % 2 ? '#ffb03a' : '#ff6a1a';
+    ctx.beginPath(); ctx.moveTo(fx - 5, py + TILE - 8);
+    ctx.quadraticCurveTo(fx, py + TILE - 8 - fh, fx + 5, py + TILE - 8); ctx.closePath(); ctx.fill();
+  }
+  text(String(left), px + TILE - 9, py + 10, 12, '#ffe2b0', 'center', '700');
+}
+function drawUnit(u, now) {
+  const cx = BX + u.x * TILE + TILE / 2, cy = BY + u.y * TILE + TILE / 2;
+  const bob = Math.sin(now / 500 + u.x + u.y) * 1.5;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(cx, cy + 19, 17, 6, 0, 0, Math.PI * 2); ctx.fill();
+  if (selected === u) {
+    ctx.strokeStyle = '#ffe27a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(cx, cy + bob, 23, 0, Math.PI * 2); ctx.stroke(); ctx.lineWidth = 1;
+  }
+  const grad = ctx.createRadialGradient(cx - 7, cy - 12 + bob, 4, cx, cy + bob, 22);
+  grad.addColorStop(0, '#ffffff'); grad.addColorStop(0.25, u.color); grad.addColorStop(1, '#1c1410');
+  ctx.fillStyle = u.acted && u.side === 'hero' ? '#6b6259' : grad;
+  ctx.beginPath(); ctx.arc(cx, cy + bob, 19, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = u.side === 'hero' ? '#ffe9b0' : '#2a0f0a'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, cy + bob, 19, 0, Math.PI * 2); ctx.stroke(); ctx.lineWidth = 1;
+  text(u.icon, cx, cy + bob + 1, 21, '#fff6e0', 'center', '700');
+  if (u.side === 'hero') text(u.name, cx, cy - 27 + bob, 11, '#fff3d0', 'center', '700');
+  // HP bar
+  const bw = 40, bx = cx - bw / 2, by = cy + 22;
+  ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(bx - 1, by - 1, bw + 2, 8);
+  const frac = u.hp / u.maxHp;
+  ctx.fillStyle = frac > 0.5 ? '#7fc24a' : frac > 0.25 ? '#e8b23a' : '#e04a3a';
+  ctx.fillRect(bx, by, bw * frac, 6);
+  text(u.hp + '', cx, by + 3, 10, '#ffffff', 'center', '700');
+}
+function drawButton(x, y, w, h, label, fn, hot) {
+  ctx.fillStyle = hot ? '#8a3b14' : '#3a2a1c'; rr(x, y, w, h, 7); ctx.fill();
+  ctx.strokeStyle = hot ? '#ffb03a' : '#7a5c38'; rr(x, y, w, h, 7); ctx.stroke();
+  text(label, x + w / 2, y + h / 2 + 1, 15, '#ffe9c4', 'center', '700');
+  buttons.push({ x, y, w, h, fn });
+}
+function drawPanel(now) {
+  const map = MAPS[mapIndex];
+  ctx.fillStyle = 'rgba(28,19,13,0.94)'; rr(PX, BY, PW, 540, 12); ctx.fill();
+  ctx.strokeStyle = '#7a5c38'; rr(PX, BY, PW, 540, 12); ctx.stroke();
+  let y = BY + 26;
+  text('MAP ' + (mapIndex + 1) + '/12 · ' + CHAPTERS[map.chapter], PX + 18, y, 13, '#c9a86a'); y += 26;
+  text(map.name, PX + 18, y, 27, '#ffe9c4', 'left', '700');
+  text('Turn ' + turn + ' / par ' + map.par, PX + PW - 18, y, 17, turn <= map.par ? '#9fd67a' : '#e88a6a', 'right', '700'); y += 28;
+  text('Objective: defeat all ' + stats.totalFoes + ' enemies — ' + foes().length + ' remain · ' + stats.kills + ' felled', PX + 18, y, 14, '#e8dcc2'); y += 22;
+  text('Ember damage dealt: ' + stats.emberDamage + ' (' + stats.emberKills + ' kills) · tiles burned: ' + stats.tilesBurned, PX + 18, y, 14, '#ffb03a'); y += 16;
+  ctx.strokeStyle = '#5a4630'; ctx.beginPath(); ctx.moveTo(PX + 18, y); ctx.lineTo(PX + PW - 18, y); ctx.stroke(); y += 24;
+
+  if (forecast) {
+    const f = forecast;
+    ctx.fillStyle = 'rgba(90,32,12,0.85)'; rr(PX + 14, y - 16, PW - 28, 166, 10); ctx.fill();
+    ctx.strokeStyle = '#ff9a3c'; rr(PX + 14, y - 16, PW - 28, 166, 10); ctx.stroke();
+    text('⚔  DAMAGE FORECAST', PX + 28, y + 2, 16, '#ffd9a0', 'left', '700'); y += 30;
+    text(f.att.name + ' (' + f.att.cls + ')  →  ' + f.def.name, PX + 28, y, 17, '#ffffff', 'left', '700'); y += 26;
+    text('Damage ' + f.dmg + '   ·   Hit ' + f.hit + '%   ·   ' + f.def.name + ' HP ' + f.def.hp + ' → ' + Math.max(0, f.def.hp - f.dmg) + (f.lethal ? '  ☠ LETHAL' : ''), PX + 28, y, 15, '#ffe9c4'); y += 24;
+    text(f.canCounter ? 'Counter ' + f.counter + ' damage' + (f.counterLethal ? '  ☠ WOULD KILL ' + f.att.name : '') : 'No counterattack (out of their range)', PX + 28, y, 15, f.counterLethal ? '#ff8a7a' : '#cdbfa4'); y += 24;
+    text('Terrain: ' + TERRAIN[terrain[f.def.y][f.def.x]].name + ' (DEF +' + TERRAIN[terrain[f.def.y][f.def.x]].def + ')' +
+         (embers.has(key(f.def.x, f.def.y)) ? ' · standing in embers: +4 at phase end' : ''), PX + 28, y, 14, '#ffb03a'); y += 26;
+    text('Click the enemy again / Enter to strike · Esc to cancel', PX + 28, y, 13, '#a89474'); y += 34;
+  } else if (selected) {
+    const u = selected;
+    ctx.fillStyle = u.color; ctx.beginPath(); ctx.arc(PX + 42, y + 12, 22, 0, Math.PI * 2); ctx.fill();
+    text(u.icon, PX + 42, y + 13, 24, '#fff6e0', 'center', '700');
+    text(u.name + ' — ' + u.cls, PX + 76, y + 2, 21, '#ffffff', 'left', '700');
+    text('HP ' + u.hp + '/' + u.maxHp + '   ATK ' + (u.atk + u.atkBuff) + '   DEF ' + u.def + '   MOVE ' + u.move + '   RANGE ' + u.rMin + '–' + u.rMax, PX + 76, y + 26, 14, '#e8dcc2');
+    y += 52;
+    text('Ground: ' + TERRAIN[terrain[u.y][u.x]].name + (embers.has(key(u.x, u.y)) ? ' — BURNING: −4 HP at phase end' : ''), PX + 18, y, 14, embers.has(key(u.x, u.y)) ? '#ff9a3c' : '#cdbfa4'); y += 22;
+    if (u.side === 'hero') {
+      text((u.abilityUsed ? '✕ ' : '✦ ') + u.ability + ': ' + u.abilityText + (u.abilityUsed ? ' (spent)' : '  [Q]'), PX + 18, y, 14, u.abilityUsed ? '#8a7a62' : '#ffd9a0'); y += 24;
+      text(u.acted ? 'Has acted this turn.' : u.moved ? 'Moved — click a red-ringed enemy to attack, W to wait.' : 'Blue tiles: move range. Your path will burn behind you.', PX + 18, y, 14, '#9fd67a'); y += 26;
+    } else { text('Enemy — their movement leaves embers too. Bait them across your trail.', PX + 18, y, 14, '#e8a08a'); y += 26; }
+  }
+
+  // hero roster strip
+  y = Math.max(y, BY + 300);
+  text('YOUR SIX', PX + 18, y, 12, '#c9a86a'); y += 20;
+  heroes().concat(units.filter(u => u.side === 'hero' && u.hp <= 0)).forEach((h, i) => {
+    const hx = PX + 18 + (i % 3) * 150, hy = y + Math.floor(i / 3) * 44;
+    ctx.fillStyle = h.hp <= 0 ? 'rgba(60,50,44,0.7)' : h === selected ? 'rgba(122,74,28,0.9)' : 'rgba(52,38,24,0.9)';
+    rr(hx, hy, 142, 38, 7); ctx.fill();
+    ctx.fillStyle = h.hp <= 0 ? '#555' : h.color; ctx.beginPath(); ctx.arc(hx + 18, hy + 19, 13, 0, Math.PI * 2); ctx.fill();
+    text(h.icon, hx + 18, hy + 20, 15, '#fff6e0', 'center', '700');
+    text(h.name, hx + 38, hy + 13, 14, '#ffe9c4', 'left', '700');
+    text(h.hp <= 0 ? 'fallen' : 'HP ' + h.hp + '/' + h.maxHp + (h.acted ? ' · done' : ''), hx + 38, hy + 28, 12, '#cdbfa4');
+  });
+  y += 96;
+  // log
+  ctx.strokeStyle = '#5a4630'; ctx.beginPath(); ctx.moveTo(PX + 18, y); ctx.lineTo(PX + PW - 18, y); ctx.stroke(); y += 16;
+  for (const line of log.slice(0, 4)) { text('· ' + line, PX + 18, y, 12.5, '#b8a888'); y += 17; }
+
+  drawButton(PX + 18, BY + 540 - 52, 150, 40, '⏭ End Turn [E]', endTurn, heroes().every(h => h.acted));
+  drawButton(PX + 178, BY + 540 - 52, 120, 40, 'Wait [W]', () => selected && waitUnit(selected), false);
+  drawButton(PX + 308, BY + 540 - 52, 144, 40, 'Atlas [A]', () => { screen = 'atlas'; }, false);
+}
+function drawBattle(now) {
+  // backdrop
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#241811'); g.addColorStop(1, '#120c08');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // title + turn order bar
+  text('🔥 EMBERLINE', 18, 30, 30, '#ffd9a0', 'left', '700');
+  text('every move leaves fire behind — your trail burns friend and foe', 262, 32, 15, '#c9a86a');
+  const order = heroes().concat(foes()).sort((a, b) => (b.move - a.move) || (a.side === b.side ? 0 : a.side === 'hero' ? -1 : 1));
+  text('TURN ORDER', 18, 62, 11, '#a89474');
+  order.slice(0, 15).forEach((u, i) => {
+    const ox = 120 + i * 44;
+    ctx.fillStyle = u.acted && u.side === 'hero' ? '#4a423a' : u.color;
+    ctx.beginPath(); ctx.arc(ox, 62, 16, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = u === selected ? '#ffe27a' : u.side === 'hero' ? '#ffe9b0' : '#7a2a1a';
+    ctx.lineWidth = u === selected ? 3 : 1.5;
+    ctx.beginPath(); ctx.arc(ox, 62, 16, 0, Math.PI * 2); ctx.stroke(); ctx.lineWidth = 1;
+    text(u.icon, ox, 63, 16, '#fff6e0', 'center', '700');
+  });
+  text(phase === 'player' ? 'YOUR PHASE' : 'ENEMY PHASE', PX + PW, 34, 17, phase === 'player' ? '#9fd67a' : '#ff8a7a', 'right', '700');
+  text('Tab cycle · arrows+Enter · Q ability · E end turn', PX + PW, 60, 13, '#a89474', 'right');
+
+  // board frame + tiles
+  ctx.fillStyle = '#0d0906'; rr(BX - 6, BY - 6, COLS * TILE + 12, ROWS * TILE + 12, 10); ctx.fill();
+  ctx.strokeStyle = '#7a5c38'; rr(BX - 6, BY - 6, COLS * TILE + 12, ROWS * TILE + 12, 10); ctx.stroke();
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) drawTile(x, y, now);
+  for (const [k, left] of embers) { const [x, y] = k.split(',').map(Number); drawEmber(x, y, left, now); }
+
+  // move-range overlay + hovered path (the future trail)
+  if (selected && selected.side === 'hero' && !selected.moved && phase === 'player') {
+    for (const dest of reachable.values()) {
+      ctx.fillStyle = 'rgba(70,140,255,0.30)';
+      ctx.fillRect(BX + dest.x * TILE + 2, BY + dest.y * TILE + 2, TILE - 4, TILE - 4);
+      text(String(dest.cost), BX + dest.x * TILE + 10, BY + dest.y * TILE + 10, 11, 'rgba(220,238,255,0.9)', 'center', '700');
+    }
+    const focusTile = hover || cursor;   // keyboard cursor previews the path too
+    const focus = reachable.get(key(focusTile.x, focusTile.y));
+    if (focus) {
+      for (const p of focus.path) {
+        ctx.fillStyle = 'rgba(255,140,40,0.75)';
+        ctx.beginPath(); ctx.arc(BX + p.x * TILE + TILE / 2, BY + p.y * TILE + TILE / 2, 7, 0, Math.PI * 2); ctx.fill();
+      }
+      text('this path burns', BX + focus.x * TILE + TILE / 2, BY + focus.y * TILE - 8, 12, '#ffb03a', 'center', '700');
+    }
+  }
+  // attack-range rings
+  if (selected && selected.side === 'hero' && !selected.acted && phase === 'player') {
+    for (const foe of attackTargets(selected)) {
+      ctx.strokeStyle = '#ff4a3a'; ctx.lineWidth = 3;
+      rr(BX + foe.x * TILE + 3, BY + foe.y * TILE + 3, TILE - 6, TILE - 6, 8); ctx.stroke(); ctx.lineWidth = 1;
+      text('⚔', BX + foe.x * TILE + TILE - 11, BY + foe.y * TILE + 12, 15, '#ff8a7a', 'center', '700');
+    }
+  }
+  // keyboard cursor
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 2;
+  rr(BX + cursor.x * TILE + 1, BY + cursor.y * TILE + 1, TILE - 2, TILE - 2, 6); ctx.stroke(); ctx.lineWidth = 1;
+
+  for (const u of units) if (u.hp > 0) drawUnit(u, now);
+  floaters = floaters.filter(f => now - f.t < 1400);
+  for (const f of floaters) {
+    text(f.text, BX + f.x * TILE + TILE / 2, BY + f.y * TILE - 6 - (now - f.t) / 40, 19, f.color, 'center', '700');
+  }
+  drawPanel(now);
+
+  // bottom legend
+  text('🌲 forest: DEF+2, hit 70%   ▲ high ground: +2 ATK   🌊 river: cost 3, DEF−1   ✚ shrine: +4 HP/turn   🔥 ember trail: −4 HP, burns 2 turns   ▦ ruins: impassable',
+       18, H - 26, 14, '#cdbfa4');
+  if (banner && now < bannerUntil) {
+    ctx.fillStyle = 'rgba(16,10,6,0.82)'; rr(140, 300, 640, 84, 14); ctx.fill();
+    ctx.strokeStyle = '#ffb03a'; rr(140, 300, 640, 84, 14); ctx.stroke();
+    text(banner, 460, 334, 27, '#ffe9c4', 'center', '700');
+    text('Defeat every enemy. Mind where your own fire falls.', 460, 362, 15, '#c9a86a', 'center');
+  }
+}
+function drawAtlas() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#241811'); g.addColorStop(1, '#120c08');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  text('🔥 EMBERLINE — CAMPAIGN ATLAS', 48, 52, 34, '#ffd9a0', 'left', '700');
+  text('12 maps · 3 chapters · 6 heroes · 8 enemy types · one rule: every move leaves fire behind', 48, 88, 17, '#c9a86a');
+  text('Cleared ' + campaign.cleared + '/12 · ★ ' + campaign.stars + '/36 · campaign ember damage ' + campaign.emberDamage + ' · heroes lost ' + campaign.heroesLost,
+       48, 118, 16, '#e8dcc2');
+  CHAPTERS.forEach((ch, ci) => {
+    const cx = 48 + ci * 404;
+    text(ch, cx, 158, 19, '#ffb03a', 'left', '700');
+    MAPS.filter(m => m.chapter === ci).forEach((m, i) => {
+      const idx = MAPS.indexOf(m), y = 186 + i * 104;
+      const cleared = idx < campaign.cleared, current = idx === mapIndex;
+      ctx.fillStyle = current ? 'rgba(122,58,20,0.95)' : cleared ? 'rgba(52,64,36,0.92)' : 'rgba(44,33,22,0.92)';
+      rr(cx, y, 380, 92, 12); ctx.fill();
+      ctx.strokeStyle = current ? '#ffb03a' : '#6a5136'; rr(cx, y, 380, 92, 12); ctx.stroke();
+      text((idx + 1) + '. ' + m.name, cx + 18, y + 26, 20, '#ffe9c4', 'left', '700');
+      text(cleared ? '✓ cleared' : current ? '▶ in progress — turn ' + turn : 'locked', cx + 362, y + 26, 14,
+           cleared ? '#9fd67a' : current ? '#ffb03a' : '#8a7a62', 'right', '700');
+      text(m.foes.length + ' enemies · par ' + m.par + ' turns · ' + m.biome, cx + 18, y + 52, 14, '#cdbfa4');
+      const roster = m.foes.map(f => ENEMIES[f].cls).filter((v, j, a) => a.indexOf(v) === j).join(' · ');
+      text(roster.length > 52 ? roster.slice(0, 51) + '…' : roster, cx + 18, y + 74, 12, '#a89474');
+    });
+  });
+  // hero + enemy roster
+  let y = 632;
+  text('HEROES  ' + HEROES.map(h => h.icon + ' ' + h.name + ' the ' + h.cls).join('    '), 48, y, 14.5, '#9fd6c9'); y += 26;
+  text('ENEMIES  ' + Object.values(ENEMIES).map(e => e.icon + ' ' + e.cls).join('    '), 48, y, 14.5, '#e8a08a'); y += 30;
+  drawButton(48, y - 6, 220, 38, '← Back to battle [A]', () => { screen = 'battle'; }, false);
+  text('Finite by design: clear map 12, The Ashen Crown, and the campaign audit is final. No endless mode.', 300, y + 13, 14, '#a89474');
+}
+function drawAudit() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#241811'); g.addColorStop(1, '#120c08');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const map = MAPS[mapIndex], win = result && result.win;
+  text(win ? '🏆 VICTORY — ' + map.name : '☠ DEFEAT — ' + map.name, 640, 84, 40, win ? '#ffd9a0' : '#ff8a7a', 'center', '700');
+  text('Map ' + (mapIndex + 1) + '/12 · ' + CHAPTERS[map.chapter] + ' · battle audit', 640, 126, 17, '#c9a86a', 'center');
+  if (win) text('★'.repeat(result.stars) + '☆'.repeat(3 - result.stars) + '   RANK ' + result.rank, 640, 168, 34, '#ffb03a', 'center', '700');
+  const rows = [
+    ['Turns taken', turn + '  (par ' + map.par + (turn <= map.par ? ' — under par ✓' : ' — over par') + ')'],
+    ['Enemies felled', stats.kills + ' / ' + stats.totalFoes],
+    ['Heroes standing', heroes().length + ' / 6   (lost ' + stats.heroesLost + ')'],
+    ['Damage dealt by weapons & abilities', String(stats.damageDealt)],
+    ['🔥 Damage dealt by ember trails', stats.emberDamage + '  (' + stats.emberKills + ' kills by fire alone)'],
+    ['Tiles set burning', String(stats.tilesBurned)],
+    ['Share of damage from your own trail', Math.round(100 * stats.emberDamage / Math.max(1, stats.emberDamage + stats.damageDealt)) + '%'],
+    ['Campaign so far', campaign.cleared + '/12 maps · ★ ' + campaign.stars + '/36 · ember damage ' + campaign.emberDamage],
+  ];
+  let y = 226;
+  ctx.fillStyle = 'rgba(28,19,13,0.95)'; rr(290, y - 30, 700, rows.length * 44 + 36, 14); ctx.fill();
+  ctx.strokeStyle = '#7a5c38'; rr(290, y - 30, 700, rows.length * 44 + 36, 14); ctx.stroke();
+  for (const [label, value] of rows) {
+    text(label, 330, y, 17, '#cdbfa4');
+    text(value, 950, y, 17, '#ffe9c4', 'right', '700');
+    y += 44;
+  }
+  y += 22;
+  const last = win && mapIndex === MAPS.length - 1;
+  drawButton(440, y, 400, 48, last ? 'Campaign complete — view atlas [Enter]' : win ? 'Next map: ' + MAPS[mapIndex + 1].name + ' [Enter]' : 'Retry this map [Enter]', nextAfterAudit, true);
+  text('The trail you drew did ' + stats.emberDamage + ' of the work. Draw the next one better.', 640, y + 82, 15, '#a89474', 'center');
+}
+
+// ---------- staged screenshot scenes (deterministic, numbers interlock) ----------
+// play: map 7, turn 4, 4 of 9 foes felled, ember damage 18.
+// forecast: same battle, Mira vs the Brute. audit: same map won on
+// turn 7 (par 8), ember damage grown 18 → 34, all 9 felled, none lost.
+function stageBattle() {
+  campaign = { cleared: 6, stars: 15, emberDamage: 121, heroesLost: 1 };
+  startMap(6, true);
+  turn = 4;
+  stats = freshStats();
+  Object.assign(stats, { totalFoes: 9, kills: 4, emberDamage: 18, emberKills: 1, damageDealt: 64, tilesBurned: 23, heroesLost: 0 });
+  const place = (name, x, y, hp) => {
+    const u = units.find(v => v.name === name); if (!u) return null;
+    u.x = x; u.y = y; if (hp) u.hp = hp; terrain[y][x] = terrain[y][x] === '#' || terrain[y][x] === '~' ? '.' : terrain[y][x];
+    return u;
+  };
+  place('Mira', 5, 4, 26); place('Tomas', 4, 6, 28); place('Sera', 3, 3, 24);
+  place('Bram', 5, 6, 31); place('Ilya', 2, 5, 18); place('Noa', 6, 2, 25);
+  // The Brute stands next to Mira (the forecast shot); the rest hold the far bank.
+  const foeList = foes().sort((a, b) => (b.cls === 'Brute') - (a.cls === 'Brute'));
+  const spots = [[6,4,29],[8,3,18],[9,5,12],[7,7,16],[11,6,20]];
+  foeList.forEach((f, i) => {
+    if (i < spots.length) { f.x = spots[i][0]; f.y = spots[i][1]; f.hp = Math.min(f.maxHp, spots[i][2]);
+      terrain[f.y][f.x] = terrain[f.y][f.x] === '#' || terrain[f.y][f.x] === '~' ? '.' : terrain[f.y][f.x]; }
+    else f.hp = 0;
+  });
+  terrain[3][3] = 'F'; terrain[4][6] = '.'; terrain[4][5] = '.'; terrain[2][8] = 'H';
+  embers = new Map();
+  for (const [x, y, l] of [[2,4,1],[3,4,2],[4,4,2],[4,5,1],[5,5,2],[6,3,1],[7,3,2],[7,4,1],[5,7,2],[6,6,1]])
+    embers.set(key(x, y), l);
+  log = ['Ilya burns for 4 on the ember trail.', 'Mira hits Brute for 8.',
+         'Hound falls to the ember trail.', '— Turn 4 · par 8 · 5 enemies left —'];
+  banner = ''; bannerUntil = 0;
+  selectUnit(units.find(u => u.name === 'Sera'));
+  cursor = { x: 4, y: 2 }; hover = { x: 4, y: 2 };
+}
+function stageShot(kind) {
+  if (kind === 'play') { stageBattle(); screen = 'battle'; }
+  else if (kind === 'forecast') {
+    stageBattle();
+    const mira = units.find(u => u.name === 'Mira');
+    const brute = foes().sort((a, b) => dist(mira, a) - dist(mira, b))[0];
+    mira.moved = true;
+    selectUnit(mira);
+    forecast = forecastFor(mira, brute);
+    cursor = { x: brute.x, y: brute.y };
+    screen = 'battle';
+  } else if (kind === 'atlas') {
+    stageBattle(); screen = 'atlas';
+  } else if (kind === 'audit') {
+    stageBattle();
+    turn = 7;
+    Object.assign(stats, { kills: 9, emberDamage: 34, emberKills: 3, damageDealt: 118, tilesBurned: 41, heroesLost: 0 });
+    for (const f of foes()) f.hp = 0;
+    campaign = { cleared: 7, stars: 18, emberDamage: 155, heroesLost: 1 };
+    result = { win: true, stars: 3, rank: 'S' };
+    screen = 'audit';
+  }
+}
+
+// ---------- boot + render loop ----------
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+if (shot) stageShot(shot); else startMap(0, false);
+function frame(now) {
+  buttons = [];
+  if (screen === 'battle') drawBattle(now);
+  else if (screen === 'atlas') drawAtlas();
+  else drawAudit();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
